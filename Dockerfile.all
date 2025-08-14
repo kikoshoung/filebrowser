@@ -1,0 +1,57 @@
+## Multistage build: First stage fetches dependencies
+FROM alpine:3.22 AS fetcher
+
+# install and copy ca-certificates, mailcap, and tini-static; download JSON.sh
+RUN apk update && \
+    apk --no-cache add ca-certificates mailcap tini-static && \
+    wget -O /JSON.sh https://raw.githubusercontent.com/dominictarr/JSON.sh/0d5e5c77365f63809bf6e77ef44a1f34b0e05840/JSON.sh
+
+## Second stage: Use Alpine with nginx for final runtime environment
+FROM alpine:3.22
+
+# Install nginx, supervisor and archive extraction tools
+RUN apk update && \
+    apk --no-cache add nginx supervisor unzip tar gzip bzip2 xz p7zip && \
+    rm -rf /var/cache/apk/*
+
+# Define non-root user UID and GID
+ENV UID=1000
+ENV GID=1000
+
+# Create user group and user
+RUN addgroup -g $GID user && \
+    adduser -D -u $UID -G user user
+
+# Create necessary directories
+RUN mkdir -p /config /database /srv /static /var/log/nginx /var/lib/nginx/tmp && \
+    chown -R user:user /config /database /srv /static && \
+    chown -R nginx:nginx /var/log/nginx /var/lib/nginx
+
+# Copy binary, scripts, and configurations into image with proper ownership
+COPY --chown=user:user filebrowser /bin/filebrowser
+COPY --chown=user:user docker/common/ /
+COPY --chown=user:user docker/alpine/ /
+COPY --chown=user:user --from=fetcher /sbin/tini-static /bin/tini
+COPY --from=fetcher /JSON.sh /JSON.sh
+COPY --from=fetcher /etc/ca-certificates.conf /etc/ca-certificates.conf
+COPY --from=fetcher /etc/ca-certificates /etc/ca-certificates
+COPY --from=fetcher /etc/mime.types /etc/mime.types
+COPY --from=fetcher /etc/ssl /etc/ssl
+
+# Copy nginx configuration
+COPY --chown=root:root nginx.conf /etc/nginx/nginx.conf
+COPY --chown=root:root supervisord.conf /etc/supervisord.conf
+
+# Ensure scripts are executable
+RUN chmod +x /healthcheck.sh /init.sh
+
+# Define healthcheck script
+HEALTHCHECK --start-period=5s --interval=10s --timeout=3s CMD /healthcheck.sh
+
+# Set volumes and exposed ports
+VOLUME /srv /config /database /static
+
+# Expose both filebrowser and nginx ports
+EXPOSE 8080 80
+
+ENTRYPOINT [ "tini", "--", "/init.sh" ]
